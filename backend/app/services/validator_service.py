@@ -13,11 +13,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session
 from app.models import Channel, RadioStation, Stream
-from app.services.healthcheck_service import probe_stream
+from app.services.healthcheck_service import _read_capped, probe_stream
 
 logger = logging.getLogger(__name__)
 
 VALIDATE_TIMEOUT = 12.0
+# httpx's per-request `timeout` only bounds the gap between reads on a
+# streamed body, not the call's total duration - a live stream that ignores
+# Range/HEAD and just trickles bytes forever never trips it. deep_validate_hls
+# makes up to 3 sequential requests (manifest, variant manifest, segment), so
+# this outer bound (used with asyncio.wait_for, same pattern as
+# healthcheck_service.probe_stream) is sized for that worst case.
+VALIDATE_WALLCLOCK_TIMEOUT = VALIDATE_TIMEOUT * 3
+# A manifest this large would be pathological for real HLS; capping the read
+# keeps a mislabeled raw/live URL from buffering an unbounded body in memory -
+# this exact pattern (buffering client.get() against a trickling server) is
+# what crashed the validator worker before probe_stream was fixed to stream +
+# cap (see healthcheck_service._read_capped); this function never got that fix.
+MANIFEST_CAP_BYTES = 262_144
+SEGMENT_CAP_BYTES = 4096
 VALIDATE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Accept": "*/*",
@@ -76,6 +90,19 @@ def _segment_content_type_ok(ct: str) -> bool:
 
 async def deep_validate_hls(url: str) -> dict[str, Any]:
     """Fetch HLS manifest, parse with m3u8, attempt first media segment (Range 4KB)."""
+    try:
+        return await asyncio.wait_for(
+            _deep_validate_hls_inner(url), timeout=VALIDATE_WALLCLOCK_TIMEOUT
+        )
+    except (TimeoutError, asyncio.TimeoutError):
+        return {
+            "status": "timeout",
+            "detail": f"No response within {int(VALIDATE_WALLCLOCK_TIMEOUT)}s",
+            "response_time_ms": int(VALIDATE_WALLCLOCK_TIMEOUT * 1000),
+        }
+
+
+async def _deep_validate_hls_inner(url: str) -> dict[str, Any]:
     start = time.monotonic()
     base_result: dict[str, Any] = {
         "status": "offline",
@@ -85,26 +112,28 @@ async def deep_validate_hls(url: str) -> dict[str, Any]:
 
     try:
         async with _client() as client:
-            r = await client.get(url)
-            base_result["response_time_ms"] = _ms(start)
+            async with client.stream("GET", url) as r:
+                base_result["response_time_ms"] = _ms(start)
+                status_code = r.status_code
+                manifest_url = str(r.url)
+                body = await _read_capped(r, MANIFEST_CAP_BYTES)
+            text = body.decode("utf-8", errors="ignore")
 
-            if r.status_code in (403, 451) and _geo_hint(r.status_code, r.text[:500]):
+            if status_code in (403, 451) and _geo_hint(status_code, text[:500]):
                 base_result["status"] = "geo_blocked"
-                base_result["detail"] = f"HTTP {r.status_code} (likely geo/restriction)"
+                base_result["detail"] = f"HTTP {status_code} (likely geo/restriction)"
                 return base_result
 
-            if r.status_code >= 400:
+            if status_code >= 400:
                 base_result["status"] = "offline"
-                base_result["detail"] = f"Manifest HTTP {r.status_code}"
+                base_result["detail"] = f"Manifest HTTP {status_code}"
                 return base_result
 
-            text = r.text
             if "#EXTM3U" not in text:
                 base_result["status"] = "offline"
                 base_result["detail"] = "Not an HLS manifest"
                 return base_result
 
-            manifest_url = str(r.url)
             playlist = m3u8.loads(text, uri=manifest_url)
 
             if playlist.is_variant and playlist.playlists:
@@ -112,24 +141,26 @@ async def deep_validate_hls(url: str) -> dict[str, Any]:
                 sub_url = getattr(variant, "absolute_uri", None) or urljoin(
                     playlist.base_uri, variant.uri
                 )
-                sub_r = await client.get(sub_url)
-                base_result["response_time_ms"] = _ms(start)
-                if sub_r.status_code in (403, 451) and _geo_hint(
-                    sub_r.status_code, sub_r.text[:500]
-                ):
+                async with client.stream("GET", sub_url) as sub_r:
+                    base_result["response_time_ms"] = _ms(start)
+                    sub_status = sub_r.status_code
+                    sub_url_final = str(sub_r.url)
+                    sub_body = await _read_capped(sub_r, MANIFEST_CAP_BYTES)
+                sub_text = sub_body.decode("utf-8", errors="ignore")
+
+                if sub_status in (403, 451) and _geo_hint(sub_status, sub_text[:500]):
                     base_result["status"] = "geo_blocked"
-                    base_result["detail"] = f"Variant manifest HTTP {sub_r.status_code}"
+                    base_result["detail"] = f"Variant manifest HTTP {sub_status}"
                     return base_result
-                if sub_r.status_code >= 400:
+                if sub_status >= 400:
                     base_result["status"] = "manifest_only"
-                    base_result["detail"] = f"Variant manifest HTTP {sub_r.status_code}"
+                    base_result["detail"] = f"Variant manifest HTTP {sub_status}"
                     return base_result
-                sub_text = sub_r.text
                 if "#EXTM3U" not in sub_text:
                     base_result["status"] = "manifest_only"
                     base_result["detail"] = "Variant response is not HLS"
                     return base_result
-                playlist = m3u8.loads(sub_text, uri=str(sub_r.url))
+                playlist = m3u8.loads(sub_text, uri=sub_url_final)
 
             seg_urls: list[str] = []
             for seg in playlist.segments[:2]:
@@ -146,40 +177,46 @@ async def deep_validate_hls(url: str) -> dict[str, Any]:
 
             seg_url = seg_urls[0]
             seg_headers = {**VALIDATE_HEADERS, "Range": "bytes=0-4095"}
-            seg_r = await client.get(seg_url, headers=seg_headers)
-            base_result["response_time_ms"] = _ms(start)
+            async with client.stream("GET", seg_url, headers=seg_headers) as seg_r:
+                base_result["response_time_ms"] = _ms(start)
+                seg_status = seg_r.status_code
+                seg_ct = seg_r.headers.get("content-type", "")
+                # A server that ignores the Range header above and streams a
+                # live, unbounded body must never be allowed to buffer past
+                # this cap - see MANIFEST_CAP_BYTES/VALIDATE_WALLCLOCK_TIMEOUT.
+                seg_body = await _read_capped(seg_r, SEGMENT_CAP_BYTES)
 
-            if seg_r.status_code in (403, 451) and _geo_hint(
-                seg_r.status_code, seg_r.text[:300] if seg_r.text else ""
+            if seg_status in (403, 451) and _geo_hint(
+                seg_status, seg_body[:300].decode("utf-8", errors="ignore")
             ):
                 base_result["status"] = "geo_blocked"
-                base_result["detail"] = f"Segment HTTP {seg_r.status_code}"
+                base_result["detail"] = f"Segment HTTP {seg_status}"
                 return base_result
 
-            if seg_r.status_code == 404:
+            if seg_status == 404:
                 base_result["status"] = "manifest_only"
                 base_result["detail"] = "First segment returned 404"
                 return base_result
 
-            if seg_r.status_code not in (200, 206):
+            if seg_status not in (200, 206):
                 base_result["status"] = "manifest_only"
-                base_result["detail"] = f"Segment HTTP {seg_r.status_code}"
+                base_result["detail"] = f"Segment HTTP {seg_status}"
                 return base_result
 
-            body = seg_r.content or b""
-            if len(body) < 1:
+            if len(seg_body) < 1:
                 base_result["status"] = "manifest_only"
                 base_result["detail"] = "Empty segment response"
                 return base_result
 
-            ct = seg_r.headers.get("content-type", "")
-            if _segment_content_type_ok(ct):
+            if _segment_content_type_ok(seg_ct):
                 base_result["status"] = "verified"
-                base_result["detail"] = f"Segment OK ({len(body)} bytes, {ct[:50]})"
+                base_result["detail"] = (
+                    f"Segment OK ({len(seg_body)} bytes, {seg_ct[:50]})"
+                )
             else:
                 base_result["status"] = "manifest_only"
                 base_result["detail"] = (
-                    f"Segment bytes received but unusual content-type: {ct[:60]}"
+                    f"Segment bytes received but unusual content-type: {seg_ct[:60]}"
                 )
             return base_result
 
